@@ -1,6 +1,7 @@
 """بوت تيليغرام (Test): نفس وظائف البوت الأصلي بتصميم مختلف."""
+from urllib.parse import quote
 import os, re, html, asyncio, logging, random, string, math
-from telegram import Update, InlineKeyboardButton as B, InlineKeyboardMarkup as M, BotCommand
+from telegram import Update, InlineKeyboardButton as B, InlineKeyboardMarkup as M, BotCommand, KeyboardButton, ReplyKeyboardMarkup
 from telegram.ext import (Application, CommandHandler, CallbackQueryHandler, MessageHandler,
                           ConversationHandler as CH, ContextTypes, filters)
 import db, ops
@@ -10,7 +11,7 @@ log = logging.getLogger("bot")
 api = Ichancy()
 ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0") or 0)
 ADMIN_CHAT = int(os.getenv("ADMIN_CHAT_ID", "0") or 0) or ADMIN_ID   # مجموعة اختيارية لاستقبال الطلبات
-TITLE = os.getenv("BOT_TITLE", "Test")
+TITLE = os.getenv("BOT_TITLE", "Mrbean ichancy")
 END = CH.END
 METHODS = ops.METHODS
 
@@ -19,16 +20,27 @@ BACK = M([[b("🏠 القائمة الرئيسية", "menu")]])
 
 # ---------------------------------------------------------------- واجهات
 def menu_kb():
-    return M([[b("⚡️ حساب Ichancy", "ichancy")],
-              [b("شحن رصيد 📥", "deposit"), b("سحب رصيد 📤", "withdrawal")],
-              [b("نظام الإحالات 💰", "referral")],
-              [b("إهداء رصيد 🎁", "send_gift"), b("كود هدية 🎁", "reseive_gift")],
-              [b("رسالة للأدمن 📨", "admin_message"), b("تواصل معنا ✉️", "contact_us")],
-              [b("السجل 📜", "log"), b("الشروحات 📝", "guides")],
-              [b("الشروط والأحكام 📌", "terms_and_conditions")]])
+    return M([[b("📥 شحن البوت", "deposit")], [b("🏆 استخدام أكواد الجوائز", "reseive_gift")],
+              [b("⚡️ حساب Ichancy", "ichancy"), b("📤 سحب رصيد", "withdrawal")],
+              [b("💰 نظام الإحالات", "referral"), b("🎁 إهداء رصيد", "send_gift")],
+              [b("📨 رسالة للأدمن", "admin_message"), b("✉️ تواصل معنا", "contact_us")],
+              [b("📜 السجل", "log"), b("📝 الشروحات", "guides")],
+              [b("📌 الشروط والأحكام", "terms_and_conditions")]])
 
 def welcome(u):
-    return f"👋 أهلاً بك في بوت {TITLE}\n\n💼 رصيد محفظتك: {u['wallet']:.2f}$\n\nاختر من القائمة:"
+    return (f"👋 مرحباً بكم في بوت {html.escape(TITLE)}\nشكراً لكم على اختياركم الانضمام إلينا.\n"
+            f"<blockquote>🔹 القائمة الرئيسية:</blockquote>\nرصيدك في البوت: {u['wallet']:g}$\nرقم الايدي الخاص بك: <code>{u['tg_id']}</code>")
+
+def contact_kb():
+    return ReplyKeyboardMarkup([[KeyboardButton("📩 مشاركة معلومات التواصل", request_contact=True)]], resize_keyboard=True, is_persistent=True)
+
+def first_step():
+    links = []
+    fb, ch = db.get("facebook_url"), db.get("required_channel")
+    if fb: links.append(f'📱 <a href="{html.escape(fb)}">صفحتنا على الفيسبوك</a>')
+    if ch: links.append(f'📢 <a href="https://t.me/{ch.lstrip("@")}">قناتنا على التلغرام</a>')
+    return ("<blockquote>1️⃣ الخطوة الأولى</blockquote>\nيجب عليك شحن رصيدك أولاً.\nأو يمكنك الشحن عن طريق كود هدية تحصل عليه من الأدمن "
+            "أو من صفحتنا أو قناتنا.\n\n" + "\n".join(links))
 
 def methods_kb(prefix, only_configured=False):
     """only_configured: لا تعرض إلا الطرق التي أُدخل لها رقم استلام (للشحن)."""
@@ -45,6 +57,16 @@ async def say(update, text, kb=None, h=False):
         except Exception: pass
     await update.effective_chat.send_message(text, reply_markup=kb, parse_mode=pm)
 
+async def is_member(tg_bot, ch, uid):
+    try: return (await tg_bot.get_chat_member(ch, uid)).status in ("member", "administrator", "creator")
+    except Exception as e:
+        log.warning("تحقق القناة (هل البوت أدمن فيها؟): %s", e); return False
+
+async def send_rules(update, ch):
+    kb = [[B("انضم الى القناة", url=f"https://t.me/{ch.lstrip('@')}")], [b("✅ انضممت، تحقق", "menu")]]
+    await update.effective_chat.send_message(f"<blockquote>{html.escape(db.get('welcome_rules'))}</blockquote>",
+                                             reply_markup=M(kb), parse_mode="HTML")
+
 async def gate(update, ctx=None):
     eu = update.effective_user
     ref = None
@@ -56,6 +78,9 @@ async def gate(update, ctx=None):
         await update.effective_chat.send_message("⛔ تم تقييد حسابك. تواصل مع الدعم."); return None
     if db.get("maintenance") == "1" and eu.id != ADMIN_ID:
         await update.effective_chat.send_message("🛠 البوت في صيانة مؤقتة، حاول لاحقاً."); return None
+    ch = db.get("required_channel")
+    if ch and eu.id != ADMIN_ID and not await is_member(update.get_bot(), ch, eu.id):
+        await send_rules(update, ch); return None
     return u
 
 async def notify_admin(ctx, text, kb=None):
@@ -68,15 +93,32 @@ def fresh(u): return db.get_user(u["tg_id"])
 # ---------------------------------------------------------------- الأوامر
 async def start(update: Update, ctx):
     u = await gate(update, ctx)
-    if u: await say(update, welcome(u), menu_kb())
+    if u:
+        await update.effective_chat.send_message(first_step(), parse_mode="HTML", reply_markup=contact_kb())
+        await update.effective_chat.send_message(welcome(u), parse_mode="HTML", reply_markup=menu_kb())
     return END
 
 async def balance_cmd(update: Update, ctx):
     u = await gate(update)
-    if u:
-        await say(update, f"💼 رصيد المحفظة: {u['wallet']:.2f}$\n🆔 معرّفك على تيليغرام: <code>{u['tg_id']}</code>\n"
-                          "(استخدم هذا المعرّف لاستلام الهدايا)", BACK, h=True)
+    if u: await say(update, f"<blockquote>💰 معلومات الرصيد</blockquote>\nرصيدك في محفظة البوت: <code>{u['wallet']:g}</code>$", BACK, h=True)
     return END
+
+async def profile_cmd(update: Update, ctx):
+    u = await gate(update)
+    if u: await say(update, f"👤 ملفي\n\n🆔 معرّفك: <code>{u['tg_id']}</code>\n🎮 حساب Ichancy: {html.escape(u['game_login'] or 'لم يُنشأ بعد')}\n💼 المحفظة: {u['wallet']:.2f}$", BACK, h=True)
+    return END
+
+async def help_cmd(update: Update, ctx):
+    await update.effective_chat.send_message("يرجى مشاركة معلومات التواصل لكي نتواصل معك، فقط اضغط زر المشاركة.", reply_markup=contact_kb())
+    return END
+
+async def got_contact(update: Update, ctx):
+    u, c = db.upsert_user(update.effective_user.id, update.effective_user.username), update.message.contact
+    if c.user_id != u["tg_id"]: return
+    text = f"📞 طلب مساعدة: +{c.phone_number.lstrip('+')} @{u['tg_username'] or '—'}"
+    db.x("INSERT INTO messages(tg_id,text) VALUES(?,?)", (u["tg_id"], text))
+    await notify_admin(ctx, f"{text}\nالمعرّف: {u['tg_id']}")
+    await update.message.reply_text("✅ وصلت معلوماتك، سنتواصل معك.")
 
 # ---------------------------------------------------------------- مركز حساب Ichancy
 async def hub(update, ctx, u):
@@ -121,7 +163,7 @@ async def simple_cb(update: Update, ctx):
     u = await gate(update)
     if not u: return
     d = q.data
-    if d == "menu": await say(update, welcome(u), menu_kb())
+    if d == "menu": await say(update, welcome(u), menu_kb(), h=True)
     elif d == "ichancy": await hub(update, ctx, u)
     elif d == "terms_and_conditions": await say(update, db.get("terms_text"), BACK)
     elif d == "guides":
@@ -142,14 +184,15 @@ async def simple_cb(update: Update, ctx):
         t = "\n".join(f"{r['created_at'][5:16]}  {db.KIND_AR.get(r['kind'], r['kind'])}  {r['usd']:+.2f}$" + (f" / {r['nsp']:,} NSP" if r['nsp'] else "") for r in rows)
         await say(update, "📜 آخر العمليات:\n\n" + (t or "لا توجد عمليات بعد."), BACK)
     elif d == "referral":
-        me = (await ctx.bot.get_me()).username
+        link = f"https://t.me/{(await ctx.bot.get_me()).username}?start=ref_{u['tg_id']}"
         n = db.q("SELECT count(*) c FROM users WHERE referrer=?", (u["tg_id"],), one=True)["c"]
         e = db.q("SELECT coalesce(sum(usd),0) s FROM tx WHERE tg_id=? AND kind='referral'", (u["tg_id"],), one=True)["s"]
-        act, need = ops.active_referrals(u["tg_id"]), int(db.getf("referral_min_active"))
-        await say(update, f"💰 نظام الإحالات\n\nرابطك:\nhttps://t.me/{me}?start=ref_{u['tg_id']}\n\n"
-                          f"النسبة: {db.getf('referral_percent'):g}% من كل إيداع يقوم به المُحال.\n"
-                          f"تُحتسب الأرباح بعد {need} إحالات نشطة (قاموا بالتعبئة فعلاً).\n\n"
-                          f"👥 المُحالون: {n}\n✅ النشطون: {act} من {need}\n💵 أرباحك: {e:.2f}$", BACK)
+        need = int(db.getf("referral_min_active"))
+        stats = (f"👥 المُحالون: {n} | ✅ النشطون: {ops.active_referrals(u['tg_id'])} | 💵 أرباحك: {e:.2f}$" if n else
+                 "🚫 لم تقم بأي إحالات حتى الآن.\n🎯 شارك رابطك مع أصدقائك لتبدأ بجمع المكافآت.")
+        await say(update, f"<b>نظام الإحالات الخاص بـ Mrbean</b>\n<b>نسبة الربح:</b> {db.getf('referral_percent'):g}% من رابط الإحالة.\n"
+                          f"شرط الحصول على الجوائز هو وجود {need} إحالات نشطة على الأقل.\n\n{stats}\n\n<code>{link}</code>",
+                  M([[B("🔗 شارك رابط الإحالة الخاص بك", url=f"https://t.me/share/url?url={quote(link)}")], [b("🔄 العودة إلى القائمة", "menu")]]), h=True)
 
 # ---------------------------------------------------------------- إنشاء حساب
 S_USER, S_PASS = range(2)
@@ -160,15 +203,6 @@ async def create_entry(update: Update, ctx):
     if u["game_login"]:
         await hub(update, ctx, u); return END
     pre = ""
-    ch = db.get("required_channel")
-    if ch:
-        try:
-            m = await ctx.bot.get_chat_member(ch, update.effective_user.id)
-            ok = m.status in ("member", "administrator", "creator")
-        except Exception: ok = False
-        if not ok:
-            await say(update, f"⚠️ يجب الاشتراك بالقناة أولاً: {ch}\nثم اضغط «إنشاء حساب» مجدداً.", BACK); return END
-        pre = "✅ تم التحقق بنجاح!\n\n"
     await say(update, pre + "🔐 <b>إنشاء حساب Ichancy</b>\n\nأدخل اسم المستخدم الذي تريده.\n\n📌 الشروط:\n"
                            "• 5 أحرف أو أرقام على الأقل\n• حروف إنجليزية وأرقام فقط\n• بلا رموز خاصة أو أحرف عربية", BACK, h=True)
     return S_USER
@@ -190,8 +224,8 @@ async def got_password(update: Update, ctx):
     login, err = base, None
     for attempt in range(8):  # عند تكرار الاسم نضيف لاحقة عشوائية كما في البوت الأصلي
         ok, err = await asyncio.to_thread(api.register, login, pw)
-        if ok: break
-        login = base + "_" + "".join(random.choices(string.ascii_letters + string.digits, k=3))
+        if ok or "Duplicate" not in str(err): break
+        login = base + "".join(random.choices(string.ascii_letters + string.digits, k=3))
     if not ok:
         await say(update, f"❌ فشل إنشاء الحساب: {err}\n\nأدخل اسم مستخدم آخر:"); return S_USER
     pid = await asyncio.to_thread(api.find_player_id, login)
@@ -207,17 +241,16 @@ async def got_password(update: Update, ctx):
     return END
 
 # ---------------------------------------------------------------- محادثات بخطوة واحدة
-FALLBACKS = [CommandHandler("start", start), CommandHandler("cancel", start), CallbackQueryHandler(simple_cb, pattern="^menu$")]
 TXT = filters.TEXT & ~filters.COMMAND
 
-def one_step(pattern, prompt, fn, numeric=True, need_account=True):
+def one_step(state, prompt, fn, numeric=True, need_account=True):
     async def entry(update, ctx):
         await update.callback_query.answer()
         u = await gate(update)
         if not u: return END
         if need_account and not u["game_login"]:
             await say(update, "أنشئ حساب Ichancy أولاً.", M([[b("إنشاء حساب جديد ➕", "create_account")], [b("🏠 القائمة الرئيسية", "menu")]])); return END
-        await say(update, prompt, BACK); return 1
+        await say(update, prompt() if callable(prompt) else prompt, BACK); return state
     async def recv(update, ctx):
         u = await gate(update)
         if not u: return END
@@ -225,35 +258,36 @@ def one_step(pattern, prompt, fn, numeric=True, need_account=True):
         if numeric:
             try: val = float(val.replace(",", ""))
             except ValueError:
-                await update.message.reply_text("أدخل رقماً صحيحاً."); return 1
-            if val <= 0:
-                await update.message.reply_text("المبلغ يجب أن يكون أكبر من صفر."); return 1
+                await update.message.reply_text("أدخل رقماً صحيحاً."); return state
+            if not math.isfinite(val) or val <= 0:
+                await update.message.reply_text("المبلغ يجب أن يكون أكبر من صفر."); return state
         await say(update, await fn(ctx, u, val), welcome_kb(u))
         return END
-    return CH(entry_points=[CallbackQueryHandler(entry, pattern=f"^{pattern}$")], states={1: [MessageHandler(TXT, recv)]},
-              fallbacks=FALLBACKS, conversation_timeout=600)
+    return entry, recv
 
 def welcome_kb(u): return M([[b("⚡️ حساب Ichancy", "ichancy")], [b("🏠 القائمة الرئيسية", "menu")]])
 
 async def do_deposit(ctx, u, nsp):
     nsp, rate = int(nsp), db.site_rate()
     if rate <= 0: return "⚠️ سعر الصرف غير مضبوط، تواصل مع الإدارة."
-    usd = round(nsp / rate, 2)
+    usd = math.ceil(nsp / rate * 100 - 1e-6) / 100
     if usd < db.getf("min_deposit"): return f"❌ أقل مبلغ للشحن {db.getf('min_deposit'):g}$ (≈ {math.ceil(db.getf('min_deposit') * rate):,} NSP)"
     if not db.wallet_take(u["tg_id"], usd): return f"❌ رصيدك غير كافٍ. المطلوب {usd}$ ورصيدك {fresh(u)['wallet']:.2f}$"
-    agent = await asyncio.to_thread(api.agent_balance)
-    ok, err = (False, "رصيد الوكيل غير كافٍ") if (agent is not None and agent < nsp) else await asyncio.to_thread(api.deposit, u["player_id"], nsp)
-    if not ok:
-        db.wallet_add(u["tg_id"], usd)
-        db.log(u["tg_id"], "deposit_game_failed", 0, nsp, "failed", err)
+    tid = db.log(u["tg_id"], "deposit_game", -usd, nsp, "pending")  # يُسجَّل قبل الطلب
+    ok, err = await asyncio.to_thread(api.deposit, u["player_id"], nsp)
+    if ok:
+        db.x("UPDATE tx SET status='done' WHERE id=?", (tid,))
+        return f"✅ تمت العملية بنجاح: {nsp:,} NSP في حسابك (خُصم {usd}$)."
+    if ok is False:
+        db.wallet_add(u["tg_id"], usd); db.x("UPDATE tx SET status='failed', usd=0, note=? WHERE id=?", (err, tid))
         await notify_admin(ctx, f"⚠️ فشل إيداع {nsp} NSP للمستخدم {u['tg_id']}: {err}")
-        return "❌ فشلت العملية وأُعيد رصيدك كاملاً. حاول لاحقاً."
-    db.log(u["tg_id"], "deposit_game", -usd, nsp)
-    paid = ops.pay_referral(u, usd)
-    if paid:
-        try: await ctx.bot.send_message(paid[0], f"💰 حصلت على عمولة إحالة {paid[1]}$")
-        except Exception: pass
-    return f"✅ تمت العملية بنجاح: {nsp:,} NSP في حسابك (خُصم {usd}$)."
+        return "❌ فشلت العملية وأُعيد رصيدك كاملاً."
+    return await unknown(ctx, u, tid, "إيداع", nsp, err)
+
+async def unknown(ctx, u, tid, what, nsp, err):
+    db.x("UPDATE tx SET status='unknown', note=? WHERE id=?", (err, tid))
+    await notify_admin(ctx, f"❗ {what} مجهول النتيجة #{tid}: {nsp} NSP للمستخدم {u['tg_id']}. تحقق من الموقع ثم احسمه من الداشبورد ← المعاملات.")
+    return "⏳ لم يصلنا تأكيد من الموقع. عمليتك قيد المراجعة ولا تعِد المحاولة."
 
 async def do_withdraw(ctx, u, nsp):
     nsp, rate = int(nsp), db.site_rate()
@@ -262,13 +296,17 @@ async def do_withdraw(ctx, u, nsp):
     bal = await asyncio.to_thread(api.player_balance, u["player_id"])
     if bal is None: return "❌ تعذر الاتصال بالخدمة، حاول لاحقاً."
     if bal < nsp: return f"❌ رصيد حسابك {int(bal):,} NSP فقط."
+    usd = math.floor(nsp / rate * 100 + 1e-6) / 100
+    tid = db.log(u["tg_id"], "withdraw_game", usd, -nsp, "pending")
     ok, err = await asyncio.to_thread(api.withdraw, u["player_id"], nsp)
-    if not ok:
+    if ok:
+        db.wallet_add(u["tg_id"], usd); db.x("UPDATE tx SET status='done' WHERE id=?", (tid,))
+        return f"✅ تم سحب {nsp:,} NSP وإضافة {usd}$ إلى محفظتك."
+    if ok is False:
+        db.x("UPDATE tx SET status='failed', usd=0, note=? WHERE id=?", (err, tid))
         await notify_admin(ctx, f"⚠️ فشل سحب {nsp} NSP للمستخدم {u['tg_id']}: {err}")
         return "❌ تعذر تنفيذ السحب. حاول لاحقاً."
-    usd = round(nsp / rate, 2)
-    db.wallet_add(u["tg_id"], usd); db.log(u["tg_id"], "withdraw_game", usd, -nsp)
-    return f"✅ تم سحب {nsp:,} NSP وإضافة {usd}$ إلى محفظتك."
+    return await unknown(ctx, u, tid, "سحب", nsp, err)
 
 async def do_gift_redeem(ctx, u, code):
     amt = db.redeem_gift(code, u["tg_id"])
@@ -292,7 +330,9 @@ async def tp_start(update: Update, ctx):
     if not await gate(update): return END
     if not any(db.get(v[2]) for v in METHODS.values()):
         await say(update, "الشحن غير متاح حالياً. تواصل مع الدعم.", BACK); return END
-    await say(update, "📥 شحن رصيد\n\nاختر طريقة الدفع:", methods_kb("tp", True)); return T_METHOD
+    u = db.get_user(update.effective_user.id)
+    await say(update, f"<blockquote>شحن رصيد البوت</blockquote>\n💰 الرصيد الخاص بك: {u['wallet']:g}$\n\nاشحن رصيدك في البوت عن طريق إحدى وسائل الدفع.\n\nحدود الشحن الخاصة بكل طريقة تظهر عند اختيارها.",
+              methods_kb("tp", True), h=True); return T_METHOD
 
 async def tp_method(update: Update, ctx):
     q = update.callback_query; await q.answer()
@@ -321,6 +361,7 @@ async def tp_amount(update: Update, ctx):
     except ValueError:
         await update.message.reply_text("أدخل رقماً صحيحاً."); return T_AMT
     rate = db.getf("exchange_rate")
+    if not math.isfinite(amt): amt = 0
     usd = round(amt if cur == "USD" else amt / rate, 2) if rate > 0 else 0
     if usd < db.getf("min_deposit"):
         await update.message.reply_text(f"❌ أقل قيمة للشحن {db.getf('min_deposit'):g}$. أدخل مبلغاً أكبر:"); return T_AMT
@@ -355,7 +396,7 @@ async def po_start(update: Update, ctx):
 async def po_method(update: Update, ctx):
     q = update.callback_query; await q.answer()
     k = q.data.split("_")[1]; ctx.user_data["po"] = k
-    hint = {"syr": "رقم سيريتل كاش الذي تريد استلام أرباحك عليه", "shs": "معرّف حساب شام كاش المستلم", "shu": "معرّف حساب شام كاش المستلم"}[k]
+    hint = {"syr": "رقم سيريتل كاش الذي تريد استلام أرباحك عليه", "shs": "معرّف حساب شام كاش المستلم", "shu": "معرّف حساب شام كاش المستلم", "usdt": "عنوان محفظتك USDT على شبكة TRC20"}[k]
     await say(update, f"{METHODS[k][0]}\n\nأرسل {hint}:", BACK); return P_DEST
 
 async def po_dest(update: Update, ctx):
@@ -431,7 +472,7 @@ async def gift_amount(update: Update, ctx):
     u = db.get_user(update.effective_user.id)
     try: amt = round(float(update.message.text.replace(",", "").strip()), 2)
     except ValueError: amt = 0
-    if amt <= 0:
+    if not math.isfinite(amt) or amt <= 0:
         await update.message.reply_text("أدخل مبلغاً صحيحاً."); return G_AMT
     if not db.wallet_take(u["tg_id"], amt):
         await say(update, "❌ ليس معك رصيد كافٍ. يرجى تعبئة الرصيد.", BACK); return END
@@ -472,25 +513,33 @@ async def on_error(update, ctx):
 
 def build() -> Application:
     app = Application.builder().token(os.environ["BOT_TOKEN"]).post_init(_post_init).build()
-    conv = lambda entry, states, t=900: CH(entry_points=[entry], states=states, fallbacks=FALLBACKS, conversation_timeout=t)
-    cq = CallbackQueryHandler
-    app.add_handler(conv(cq(create_entry, pattern="^create_account$"), {S_USER: [MessageHandler(TXT, got_username)], S_PASS: [MessageHandler(TXT, got_password)]}, 600))
-    app.add_handler(conv(cq(tp_start, pattern="^deposit$"), {T_METHOD: [cq(tp_method, pattern="^tp_")], T_REF: [MessageHandler(TXT, tp_ref)],
-                                                              T_AMT: [MessageHandler(TXT, tp_amount)], T_OK: [cq(tp_confirm, pattern="^tp_(ok|no)$")]}))
-    app.add_handler(conv(cq(po_start, pattern="^withdrawal$"), {P_METHOD: [cq(po_method, pattern="^po_")], P_DEST: [MessageHandler(TXT, po_dest)],
-                                                                 P_AMT: [MessageHandler(TXT, po_amount)], P_OK: [cq(po_confirm, pattern="^po_(ok|no)$")]}))
-    app.add_handler(conv(cq(gift_start, pattern="^send_gift$"), {G_TO: [MessageHandler(TXT, gift_to)], G_AMT: [MessageHandler(TXT, gift_amount)]}))
-    app.add_handler(conv(cq(msg_start, pattern="^admin_message$"), {MSG: [MessageHandler((TXT | filters.PHOTO), msg_recv)]}))
-    app.add_handler(one_step("deposit_account", "📥 أدخل المبلغ بالليرة السورية (NSP) المراد تحويله إلى حسابك:", do_deposit))
-    app.add_handler(one_step("withdrawal_account", "📤 أدخل المبلغ بالليرة السورية (NSP) المراد سحبه من حسابك:", do_withdraw))
-    app.add_handler(one_step("reseive_gift", "🔑 أدخل كود الهدية:", do_gift_redeem, numeric=False, need_account=False))
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("balance", balance_cmd))
-    app.add_handler(CommandHandler("account", account_cmd))
+    cq, msg = CallbackQueryHandler, MessageHandler
+    async def leave(update, ctx):
+        await simple_cb(update, ctx); return END
+    entries = [cq(create_entry, pattern="^create_account$"), cq(tp_start, pattern="^deposit$"), cq(po_start, pattern="^withdrawal$"),
+               cq(gift_start, pattern="^send_gift$"), cq(msg_start, pattern="^admin_message$")]
+    states = {S_USER: [msg(TXT, got_username)], S_PASS: [msg(TXT, got_password)],
+              T_METHOD: [cq(tp_method, pattern="^tp_")], T_REF: [msg(TXT, tp_ref)], T_AMT: [msg(TXT, tp_amount)], T_OK: [cq(tp_confirm, pattern="^tp_(ok|no)$")],
+              P_METHOD: [cq(po_method, pattern="^po_")], P_DEST: [msg(TXT, po_dest)], P_AMT: [msg(TXT, po_amount)], P_OK: [cq(po_confirm, pattern="^po_(ok|no)$")],
+              G_TO: [msg(TXT, gift_to)], G_AMT: [msg(TXT, gift_amount)], MSG: [msg(TXT | filters.PHOTO, msg_recv)]}
+    for state, data, args in ((50, "deposit_account", (lambda: f"📥 أدخل المبلغ (NSP) المراد تحويله إلى حسابك.\nللتوضيح: 10,000 NSP = {10000 * db.getf('syp_per_nsp'):,.0f} ليرة.", do_deposit)),
+                              (51, "withdrawal_account", ("📤 أدخل المبلغ (NSP) المراد سحبه من حسابك:", do_withdraw)),
+                              (52, "reseive_gift", ("🔑 أدخل كود الهدية:", do_gift_redeem, False, False))):
+        entry, recv = one_step(state, *args)
+        entries.append(cq(entry, pattern=f"^{data}$")); states[state] = [msg(TXT, recv)]
+    cmds = [CommandHandler(n, f) for n, f in (("start", start), ("cancel", start), ("balance", balance_cmd),
+                                               ("profile", profile_cmd), ("help", help_cmd), ("account", account_cmd))]
+    app.add_handler(msg(filters.CONTACT, got_contact))
+    app.add_handler(CH(entry_points=entries, states=states, allow_reentry=True, conversation_timeout=900,
+                       fallbacks=cmds + [cq(leave, pattern=r"^(?!(approve|reject)_)")]))
+    for h in cmds: app.add_handler(h)
     app.add_handler(cq(admin_decide, pattern=r"^(approve|reject)_\d+$"))
     app.add_handler(cq(simple_cb))
     app.add_error_handler(on_error)
     return app
 
 async def _post_init(app):
-    await app.bot.set_my_commands([BotCommand("start", "البدء"), BotCommand("balance", "رصيدي"), BotCommand("account", "حساب Ichancy")])
+    try: await app.bot.set_my_name(TITLE)
+    except Exception as e: log.warning("set_my_name: %s", e)
+    await app.bot.set_my_commands([BotCommand("start", "بدء"), BotCommand("balance", "الأرصدة"),
+                                   BotCommand("help", "مساعدة"), BotCommand("profile", "ملفي")])

@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS requests(
   id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER NOT NULL, kind TEXT NOT NULL, method TEXT NOT NULL,
   amount REAL NOT NULL, usd REAL NOT NULL, ref TEXT, status TEXT NOT NULL DEFAULT 'pending', note TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')), decided_at TEXT);
+CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY AUTOINCREMENT, msg_id INTEGER NOT NULL, chat TEXT NOT NULL, text TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """)
 
@@ -53,13 +55,17 @@ DEFAULTS = {
     "min_withdraw": "25",       # أقل سحب بالدولار
     "syriatel_number": "",      # رقم/كود استلام سيريتل كاش
     "sham_number": "",          # رقم/معرّف استلام شام كاش
-    "referral_percent": "0",    # نسبة المُحيل من كل إيداع للمُحال (%)
+    "referral_percent": "15",    # نسبة المُحيل من كل إيداع للمُحال (%)
     "maintenance": "0",
     "support_username": "",
     "required_channel": "",     # مثال: @mychannel — اتركه فارغاً لتعطيل التحقق
     "site_rate": "0",           # وحدات NSP على الموقع مقابل 1$ (0 = نفس سعر الصرف). للعملة الجديدة اضبطه.
     "parent_id": "",            # معرّف حساب الكاشير في Ichancy (يغني عن PARENT_ID في .env)
-    "ichancy_cookie": "",       # كوكيز جلسة الكاشير (سرّية، لا تُعرض في الداشبورد)
+    "ichancy_username": "", "ichancy_password": "", "tok_access": "", "tok_refresh": "", "tok_time": "0",
+    "usdt_address": "",         # عنوان استلام USDT TRC20 (CWallet)
+    "syp_per_nsp": "10",        # كم ليرة دفع مقابل 1 NSP على الموقع
+    "facebook_url": "",
+    "welcome_rules": "شروط يجب معرفتها قبل استخدام البوت:\n\n1- التخصيص: البوت لإنشاء حسابات Ichancy وشحنها والسحب منها.\n2- الاستقلالية: حسابك هنا مستقل عن أي بوت آخر.\n3- القيود: يُمنع استخدام البوت لتبديل العملات، والمخالفة تجمّد الحساب.\n4- النزاهة: حساب واحد لكل شخص.\n\n🔻 انضم إلى قناتنا لتتمكن من استخدام البوت ومتابعة آخر التحديثات.",
     "referral_min_active": "3",  # أقل عدد إحالات نشطة لاحتساب أرباح الإحالة
     "gift_fee_percent": "0",     # عمولة الإهداء %
     "terms_text": TERMS_DEFAULT,
@@ -93,7 +99,7 @@ def getf(key):
     except ValueError: return float(DEFAULTS[key]) if DEFAULTS[key].replace('.','',1).isdigit() else 0.0
 def site_rate():
     """سعر 1$ بوحدات الموقع (NSP). إن لم يُضبط يُستخدم سعر الصرف العام."""
-    return getf("site_rate") or getf("exchange_rate")
+    return getf("exchange_rate") / (getf("syp_per_nsp") or 10)
 
 def set_(key, value):
     x("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))

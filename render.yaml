@@ -18,6 +18,10 @@ services:
         sync: false
       - key: SECRET_KEY
         sync: false
+      - key: ICHANCY_USERNAME
+        sync: false
+      - key: ICHANCY_PASSWORD
+        sync: false
       - key: EMAIL_DOMAIN
         value: example.com
       - key: SET_SHAM_NUMBER

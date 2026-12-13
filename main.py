@@ -18,8 +18,8 @@ def keepalive_loop():
             last_alert = time.time()
             try:
                 requests.post(f"https://api.telegram.org/bot{os.environ['BOT_TOKEN']}/sendMessage", timeout=15, json={
-                    "chat_id": bot.ADMIN_ID, "text": "⚠️ انقطع اتصال البوت بحساب الكاشير في Ichancy (غالباً انتهت الكوكيز). "
-                                                     "الصقوا كوكيز جديدة من الداشبورد ← الإعدادات."})
+                    "chat_id": bot.ADMIN_ID, "text": "⚠️ انقطع اتصال البوت بحساب الكاشير في Ichancy "
+                                                     f"السبب: {msg}"})
             except Exception: pass
 
 if __name__ == "__main__":

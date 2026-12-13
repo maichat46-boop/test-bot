@@ -13,9 +13,10 @@ def dec(token):
     try: return _fernet().decrypt(token.encode()).decode() if token else None
     except Exception: return None
 
-METHODS = {"syr": ("Syriatel Cash 🟢", "SYP", "syriatel_number"),
-           "shs": ("Sham Cash (SYP) 🇸🇾", "SYP", "sham_number"),
-           "shu": ("Sham Cash (USD) 💲", "USD", "sham_number")}
+METHODS = {"syr": ("🔴 SYRIATEL Cash", "SYP", "syriatel_number"),
+           "usdt": ("🟢 USDT", "USD", "usdt_address"),
+           "shs": ("🔼 SHAM Cash (SYP)", "SYP", "sham_number"),
+           "shu": ("🔼 SHAM Cash (USD)", "USD", "sham_number")}
 
 def decide(rid, action, usd=None, note=""):
     """يبتّ في طلب معلّق. يعيد (الحالة, الطلب) والحالة: ok | missing | already."""
@@ -31,11 +32,14 @@ def decide(rid, action, usd=None, note=""):
             return "already", r
         if r["kind"] == "topup":
             db.wallet_add(r["tg_id"], val); db.log(r["tg_id"], "topup", val, 0, note=f"#{rid}")
+            pay_referral(db.get_user(r["tg_id"]), val)
     else:
         if db.x(f"UPDATE requests SET status='rejected', note=?, {stamp} WHERE id=? AND status='pending'", (note, rid))[0] != 1:
             return "already", r
         if r["kind"] == "payout":
             db.wallet_add(r["tg_id"], r["usd"]); db.log(r["tg_id"], "payout_refund", r["usd"], 0, note=f"#{rid}")
+    if r["kind"] == "payout":
+        db.x("UPDATE tx SET status=? WHERE kind='payout' AND note=?", ("done" if action == "approve" else "failed", f"#{rid}"))
     return "ok", db.q("SELECT * FROM requests WHERE id=?", (rid,), one=True)
 
 def user_message(r, action, note=""):
@@ -48,7 +52,18 @@ def user_message(r, action, note=""):
 
 def active_referrals(tg):
     return db.q("""SELECT count(*) FROM users u WHERE u.referrer=? AND EXISTS(
-        SELECT 1 FROM tx WHERE tx.tg_id=u.tg_id AND tx.kind IN ('topup','deposit_game') AND tx.status='done')""", (tg,), one=True)[0]
+        SELECT 1 FROM tx WHERE tx.tg_id=u.tg_id AND tx.kind='topup' AND tx.status='done')""", (tg,), one=True)[0]
+
+def resolve(txid, succeeded):
+    """حسم عملية مجهولة بعد تأكد الأدمن من الموقع. تُنفَّذ مرة واحدة."""
+    r = db.q("SELECT * FROM tx WHERE id=?", (txid,), one=True)
+    if not r or r["kind"] not in ("deposit_game", "withdraw_game"): return False
+    usd = r["usd"] if succeeded else 0
+    if db.x("UPDATE tx SET status=?, usd=? WHERE id=? AND (status='unknown' OR (status='pending' AND created_at<datetime('now','localtime','-5 minutes')))",
+            ("done" if succeeded else "failed", usd, txid))[0] != 1: return False
+    if r["kind"] == "withdraw_game" and succeeded: db.wallet_add(r["tg_id"], r["usd"])
+    if r["kind"] == "deposit_game" and not succeeded: db.wallet_add(r["tg_id"], -r["usd"])
+    return True
 
 def pay_referral(user, usd):
     """عمولة الإحالة: فقط إذا بلغ المُحيل الحد الأدنى من الإحالات النشطة. يعيد (المُحيل, العمولة) أو None."""

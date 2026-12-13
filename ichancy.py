@@ -1,41 +1,34 @@
-"""عميل Ichancy. بدون ICHANCY_COOKIE يعمل بوضع تجريبي (Mock) للاختبار."""
-import os, random, logging, requests
-import db
+"""عميل Ichancy Agent API (توكن + تجديد تلقائي). الوضع التجريبي فقط عند ICHANCY_MOCK=1."""
+import os, time, random, logging, threading, requests
+import db, ops
+
 log = logging.getLogger("ichancy")
-BASE = "https://agents.ichancy.com/global/api/"
+_lock = threading.RLock()  # زوج توكنات واحد للوكيل: البوت والداشبورد يتشاركانه
 
 class Ichancy:
     def __init__(self):
         self.domain = os.getenv("EMAIL_DOMAIN", "example.com")
-        self._m = {}  # لاعبون وهميون (الوضع التجريبي)
+        self.base = os.getenv("ICHANCY_BASE", "https://agents.ichancy.com/global/api/UserApi/")
+        self.error = ""
+        self._m = {}
 
-    # الكوكيز و PARENT_ID: من الداشبورد أولاً ثم من .env — تتغير دون إعادة تشغيل
-    def _cookie(self): return (db.get("ichancy_cookie") or os.getenv("ICHANCY_COOKIE", "")).strip()
-    @property
-    def parent(self): return (db.get("parent_id") or os.getenv("PARENT_ID", "")).strip()
-    @property
-    def mock(self): return os.getenv("ICHANCY_MOCK") == "1" or not self._cookie()
+    mock = property(lambda self: os.getenv("ICHANCY_MOCK") == "1")
+    parent = property(lambda self: (db.get("parent_id") or os.getenv("PARENT_ID", "")).strip())
 
-    def _headers(self):
-        return {"User-Agent": os.getenv("USER_AGENT", "Mozilla/5.0"), "Cookie": self._cookie(),
-                "Accept": "application/json, text/plain, */*", "X-Requested-With": "XMLHttpRequest",
-                "Origin": "https://agents.ichancy.com", "Referer": "https://agents.ichancy.com/dashboard"}
+    def _creds(self):
+        return (db.get("ichancy_username") or os.getenv("ICHANCY_USERNAME", ""),
+                ops.dec(db.get("ichancy_password")) or os.getenv("ICHANCY_PASSWORD", ""))
 
-    def keepalive(self):
-        """طلبات خفيفة تُبقي الجلسة حيّة (كما في infinit_browsing الأصلي). تعيد (ok, رسالة)."""
-        if self.mock: return True, "mock"
-        try:
-            self._post("core/getData", {}); self._post("Agent/getAgentWallet", {}); return True, "ok"
-        except Exception as e:
-            return False, str(e)
-
-    def _post(self, path, payload):
-        r = requests.post(BASE + path, json=payload, headers=self._headers(), timeout=30)
-        if r.headers.get("cf-mitigated") == "challenge":
-            raise RuntimeError("انتهت صلاحية الكوكيز (Cloudflare). جدّدها من الداشبورد ← الإعدادات")
-        r.raise_for_status()
-        j = r.json()   # صفحة HTML بدل JSON تعني غالباً أن الجلسة انتهت
-        log.info("%s -> %s", path, str(j)[:300])
+    def _raw(self, path, payload, token=None):
+        h = {"User-Agent": os.getenv("USER_AGENT", "Mozilla/5.0"), "Accept": "application/json",
+             "Origin": "https://agents.ichancy.com", "Referer": "https://agents.ichancy.com/"}
+        if token: h["Authorization"] = f"Bearer {token}"  # الملف لا يذكر الترويسة: هذا افتراض
+        r = requests.post(self.base + path, json=payload, headers=h, timeout=30)
+        try: j = r.json()   # أخطاء 422 تأتي أيضاً بجسم JSON
+        except ValueError:
+            raise RuntimeError(f"ردّ غير مفهوم من الموقع (HTTP {r.status_code})")
+        if r.status_code >= 500 or "result" not in j:
+            raise RuntimeError(f"خطأ من الموقع (HTTP {r.status_code})")
         return j
 
     @staticmethod
@@ -43,28 +36,74 @@ class Ichancy:
         try: return j["notification"][0]["content"]
         except Exception: return "رفض الخادم العملية"
 
+    def _save(self, j):
+        t = j.get("result")
+        if not isinstance(t, dict) or not t.get("accessToken"): return None
+        db.set_("tok_access", ops.enc(t["accessToken"])); db.set_("tok_refresh", ops.enc(t["refreshToken"]))
+        db.set_("tok_time", time.time())
+        return t["accessToken"]
+
+    def _token(self, stale=None):
+        """يعيد توكناً صالحاً: المحفوظ، ثم التجديد، ثم تسجيل دخول جديد."""
+        with _lock:
+            access = ops.dec(db.get("tok_access"))
+            if access and access != stale and time.time() - db.getf("tok_time") < 3300: return access
+            refresh = ops.dec(db.get("tok_refresh"))
+            if refresh:
+                t = self._save(self._raw("refreshToken", {"refreshToken": refresh}))
+                if t: return t
+            user, pw = self._creds()
+            if not user or not pw: raise PermissionError("لم تُضبط بيانات حساب الكاشير")
+            j = self._raw("signin", {"username": user, "password": pw})
+            t = self._save(j)
+            if not t: raise PermissionError("فشل تسجيل دخول الكاشير: " + self._err(j))
+            return t
+
+    def reset_tokens(self):
+        for k in ("tok_access", "tok_refresh", "tok_time"): db.set_(k, "")
+
+    def _post(self, path, payload):
+        token = self._token()
+        j = self._raw(path, payload, token)
+        if j["result"] == "ex":  # توكن منتهٍ: لم يُنفَّذ الطلب فإعادته آمنة
+            j = self._raw(path, payload, self._token(stale=token))
+            if j["result"] == "ex": raise PermissionError("الموقع يرفض التوكن")
+        log.info("%s -> %s", path, str(j)[:300])
+        return j
+
+    def keepalive(self):
+        if self.mock: return True, "mock"
+        ok = self.agent_balance() is not None
+        return ok, self.error
+
     def register(self, login, password):
         if self.mock:
-            if login.lower() in self._m: return False, "اسم المستخدم مستخدم مسبقاً"
+            if login.lower() in self._m: return False, "Duplicate login"
             self._m[login.lower()] = {"id": str(random.randint(10**8, 10**9)), "bal": 0}
             return True, None
         try:
-            j = self._post("Player/registerPlayer", {"player": {
-                "login": login, "email": f"{login}@{self.domain}", "password": password, "parentId": self.parent}})
-            return (True, None) if j.get("result") else (False, self._err(j))
+            if not self.parent: self.detect_parent()
+            j = self._post("registerPlayer", {"player": {"email": f"{login}@{self.domain}", "password": password,
+                                                         "parentId": self.parent, "login": login}})
+            return (True, None) if j["result"] not in (None, False) else (False, self._err(j))
         except Exception as e:
             return False, str(e)
+
+    def detect_parent(self):
+        try:
+            recs = self._post("getPlayersForCurrentAgent", {"start": 0, "limit": 1, "filter": {}})["result"]["records"]
+            if recs: db.set_("parent_id", recs[0]["affiliateId"])
+        except Exception as e:
+            log.warning("detect_parent: %s", e)
 
     def find_player_id(self, login):
         if self.mock:
             p = self._m.get(login.lower()); return p["id"] if p else None
         try:
-            for start in range(0, 500, 100):
-                j = self._post("Statistics/getPlayersStatisticsPro", {"start": start, "limit": 100, "filter": {}})
-                recs = (j.get("result") or {}).get("records") or []
-                for r in recs:
-                    if str(r.get("username", "")).lower() == login.lower(): return str(r["playerId"])
-                if len(recs) < 100: break
+            j = self._post("getPlayersForCurrentAgent", {"start": 0, "limit": 20, "filter": {
+                "userName": {"action": "=", "value": login, "valueLabel": login}}})
+            for r in j["result"]["records"]:
+                if str(r.get("username", "")).lower() == login.lower(): return str(r["playerId"])
         except Exception as e:
             log.error("find_player_id: %s", e)
         return None
@@ -72,40 +111,47 @@ class Ichancy:
     def _mock_by_id(self, pid):
         return next((p for p in self._m.values() if p["id"] == str(pid)), None)
 
+    def _nsp(self, path, payload):
+        rows = self._post(path, payload)["result"]
+        return float(next(w for w in rows if w["currencyCode"] == "NSP")["balance"])
+
     def player_balance(self, pid):
         if self.mock:
             p = self._mock_by_id(pid); return p["bal"] if p else None
-        try:
-            return float(self._post("Player/getPlayerBalanceById", {"playerId": pid})["result"][0]["balance"])
+        try: return self._nsp("getPlayerBalanceById", {"playerId": pid})
         except Exception as e:
             log.error("player_balance: %s", e); return None
 
     def agent_balance(self):
         if self.mock: return 10**9
         try:
-            return float(self._post("Agent/getAgentWalletByAgentId",
-                                    {"affiliateId": self.parent, "currencyCode": "NSP"})["result"]["balance"])
+            v = self._nsp("getAgentAllWallets", {}); self.error = ""; return v
         except Exception as e:
-            log.error("agent_balance: %s", e); return None
+            self.error = str(e); log.error("agent_balance: %s", e); return None
 
     def _move(self, path, pid, amount):
+        """(True) نجحت، (False) رُفضت قطعاً، (None) النتيجة مجهولة فلا نعيد المال تلقائياً."""
+        try: self._token()
+        except Exception as e: return False, str(e)  # لم يُرسل طلب المال
         try:
-            j = self._post(path, {"amount": amount, "comment": None, "playerId": pid,
-                                  "currencyCode": "NSP", "moneyStatus": 5})
-            return (True, None) if j.get("result") not in (None, False) else (False, self._err(j))
-        except Exception as e:
-            return False, str(e)
+            j = self._post(path, {"amount": amount, "comment": "", "playerId": pid,
+                                  "currencyCode": "NSP", "currency": "NSP", "moneyStatus": 5})
+        except PermissionError as e: return False, str(e)
+        except Exception as e: return None, str(e)
+        if isinstance(j["result"], dict): return True, None
+        if j["result"] is False: return False, self._err(j)
+        return None, "ردّ غير حاسم من الموقع"
 
     def deposit(self, pid, amount):
         if self.mock:
             p = self._mock_by_id(pid)
             if not p: return False, "لاعب غير موجود"
             p["bal"] += amount; return True, None
-        return self._move("Player/depositToPlayer", pid, amount)
+        return self._move("depositToPlayer", pid, amount)
 
     def withdraw(self, pid, amount):
         if self.mock:
             p = self._mock_by_id(pid)
             if not p or p["bal"] < amount: return False, "رصيد غير كاف"
             p["bal"] -= amount; return True, None
-        return self._move("Player/withdrawFromPlayer", pid, -amount)
+        return self._move("withdrawFromPlayer", pid, -amount)
