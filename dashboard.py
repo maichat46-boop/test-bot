@@ -190,10 +190,11 @@ def requests_():
         elif status == "already": flash("سبق البتّ في هذا الطلب.")
         return redirect(url_for("requests_"))
     st = request.args.get("s", "pending")
-    rows = db.q("SELECT r.*, u.game_login FROM requests r LEFT JOIN users u USING(tg_id) WHERE ?='' OR r.status=? ORDER BY r.id DESC LIMIT 200", (st, st))
-    return render_template("requests.html", rows=rows, methods=METHODS_AR, st=st)
+    rows = db.q("SELECT r.*, u.game_login, u.pw_enc FROM requests r LEFT JOIN users u USING(tg_id) WHERE ?='' OR r.status=? ORDER BY r.id DESC LIMIT 200", (st, st))
+    pws = {r["id"]: ops.dec(r["pw_enc"]) for r in rows if r["kind"] == "acc" and r["status"] == "pending"}
+    return render_template("requests.html", pws=pws, rows=rows, methods=METHODS_AR, st=st)
 
-METHODS_AR = {"usdt": "USDT TRC20", "syr": "Syriatel Cash", "shs": "Sham Cash (SYP)", "shu": "Sham Cash (USD)"}
+METHODS_AR = {"manual": "يدوي", "usdt": "USDT TRC20", "syr": "Syriatel Cash", "shs": "Sham Cash (SYP)", "shu": "Sham Cash (USD)"}
 
 @app.route("/gifts", methods=["GET", "POST"])
 def gifts():
@@ -244,9 +245,12 @@ def settings():
         if pw or request.form.get("ichancy_username", "") != old_user: api.reset_tokens(); _cache.update(t=0)
         db.set_("welcome_rules", request.form.get("welcome_rules", ""))
         db.set_("terms_text", request.form.get("terms_text", "")); db.set_("site_support_text", request.form.get("site_support_text", ""))
+        db.set_("manual_mode", "1" if request.form.get("manual_mode") else "0"); _cache.update(t=0)
         db.set_("maintenance", "1" if request.form.get("maintenance") else "0")
         flash("تم الحفظ."); return redirect(url_for("settings"))
-    return render_template("settings.html", labels=LABELS, groups=GROUPS, hints=HINTS, v={k: db.get(k) for k in [*LABELS, "terms_text", "site_support_text", "welcome_rules", "maintenance"]})
+    return render_template("settings.html", labels=LABELS, groups=GROUPS, hints=HINTS, v={k: db.get(k) for k in [*LABELS, "terms_text", "site_support_text", "welcome_rules", "maintenance", "manual_mode"]})
+
+app.jinja_env.globals.update(manual=ops.manual, kinds=ops.KINDS)
 
 # ---------------- القوالب ----------------
 CSS = """
@@ -343,7 +347,7 @@ def T(title, body):
 TX_TABLE = """<div class="tw"><table><thead><tr><th>التاريخ</th><th>المستخدم</th><th>النوع</th><th>الدولار</th><th>NSP</th><th>الحالة</th><th>ملاحظة</th></tr></thead><tbody>
 {% for r in ROWS %}<tr><td class="mut"><span class="dt">{{r.created_at[5:16]}}</span></td><td><a href="/user/{{r.tg_id}}">{{r['game_login'] or r.tg_id}}</a></td><td>{{kind_ar.get(r.kind,r.kind)}}</td>
 <td class="{{'pos' if r.usd>0 else 'neg' if r.usd<0 else 'mut'}}"><span class="dt">{{'%+.2f'|format(r.usd) if r.usd else '—'}}</span></td><td>{{'{:,}'.format(r.nsp) if r.nsp else '—'}}</td>
-<td><span class="b b-{{r.status}}">{{st_ar.get(r.status,r.status)}}</span></td><td class="mut">{{r.note or ''}}{% if r.status in ('unknown','pending') and r.kind in ('deposit_game','withdraw_game') %}<form method="post" action="/resolve/{{r.id}}"><input type="hidden" name="_t" value="{{tok}}"><button class="btn sec" name="ok" value="1">نجحت على الموقع</button> <button class="btn danger" name="ok" value="0">لم تُنفَّذ</button></form>{% endif %}</td></tr>
+<td><span class="b b-{{r.status}}">{{st_ar.get(r.status,r.status)}}</span></td><td class="mut">{{r.note or ''}}{% if r.status in ('unknown','pending') and not (r.note or '').startswith('#') and r.kind in ('deposit_game','withdraw_game') %}<form method="post" action="/resolve/{{r.id}}"><input type="hidden" name="_t" value="{{tok}}"><button class="btn sec" name="ok" value="1">نجحت على الموقع</button> <button class="btn danger" name="ok" value="0">لم تُنفَّذ</button></form>{% endif %}</td></tr>
 {% else %}<tr><td colspan="7" class="empty">لا توجد عمليات بعد.</td></tr>{% endfor %}</tbody></table></div>"""
 def TXT(rows): return TX_TABLE.replace("ROWS", rows)
 
@@ -361,11 +365,11 @@ TEMPLATES = {"base.html": BASE,
 
 "home.html": "{% extends 'base.html' %}{% block t %}نظرة عامة{% endblock %}{% block c %}<h1>نظرة عامة</h1><div class=\"sub\">ما يحتاج قراراً منك الآن، ثم أرقام اليوم.</div>" + """
 {% if rate <= 1 %}<div class="note warn">سعر الصرف غير مضبوط. افتح الإعدادات وأدخل سعر الدولار بالليرة.</div>{% endif %}
-{% if not mock and agent is none %}<div class="note warn">تعذر الاتصال بـ Ichancy. تحقق من إيميل وكلمة سر الكاشير في الإعدادات.</div>{% endif %}{% if mock %}<div class="note warn">وضع تجريبي: لا يوجد اتصال حقيقي مع Ichancy لأن ICHANCY_MOCK=1.</div>{% endif %}
+{% if not mock and agent is none %}<div class="note warn">تعذر الاتصال بـ Ichancy. {{'الوضع اليدوي مفعّل: نفّذ الطلبات من لوحة الكاشير.' if manual() else 'تحقق من إيميل وكلمة سر الكاشير في الإعدادات.'}}</div>{% endif %}{% if mock %}<div class="note warn">وضع تجريبي: لا يوجد اتصال حقيقي مع Ichancy لأن ICHANCY_MOCK=1.</div>{% endif %}
 <section class="panel hero"><div class="ph"><h2>بانتظار المراجعة ({{pending|length}})</h2><a href="/requests">عرض كل الطلبات</a></div>
-{% for r in pending %}<div class="q"><span class="b b-neu">{{'شحن' if r.kind=='topup' else 'سحب'}}</span>
+{% for r in pending %}<div class="q"><span class="b b-neu">{{kinds[r.kind]}}</span>
 <div><div class="line"><b>{{r['game_login'] or r.tg_id}}</b><span class="b b-neu">{{methods[r.method]}}</span><b class="dt">{{'{:,.0f}'.format(r.amount)}}</b><span class="m dt">{{'%.2f'|format(r.usd)}}$</span></div>
-<div class="line m"><span class="dt">{{r.created_at[5:16]}}</span><span>{{'رقم العملية' if r.kind=='topup' else 'الحساب المستلم'}}: <span class="dt">{{r.ref}}</span></span></div></div>
+<div class="line m"><span class="dt">{{r.created_at[5:16]}}</span><span>{{ {'topup':'رقم العملية','payout':'الحساب المستلم'}.get(r.kind,'حساب Ichancy') }}: <span class="dt">{{r.ref}}</span></span></div></div>
 <a class="btn" href="/requests#r{{r.id}}">مراجعة</a></div>
 {% else %}<div class="empty">لا توجد طلبات معلّقة. سيظهر هنا كل طلب شحن أو سحب جديد.</div>{% endfor %}</section>
 <section class="kpis"><div><div class="l">المستخدمون</div><div class="v">{{s.users}}</div><div class="s">{{s.accounts}} لديهم حساب، {{s.today}} اليوم</div></div>
@@ -400,15 +404,16 @@ TEMPLATES = {"base.html": BASE,
 <section class="panel">""" + TXT("rows") + "</section>"),
 
 "requests.html": T("الطلبات", """<div class="tabs">{% for k,l in [('pending','قيد المراجعة'),('approved','مقبولة'),('rejected','مرفوضة'),('','الكل')] %}<a href="/requests?s={{k}}" class="{{'on' if st==k}}">{{l}}</a>{% endfor %}</div>
-<section class="panel">{% for r in rows %}<div class="req" id="r{{r.id}}"><div class="top"><b>طلب {{'شحن' if r.kind=='topup' else 'سحب'}} #{{r.id}}</b>
+<section class="panel">{% for r in rows %}<div class="req" id="r{{r.id}}"><div class="top"><b>طلب {{kinds[r.kind]}} #{{r.id}}</b>
 <span class="b b-{{r.status}}">{{st_ar[r.status]}}</span><span class="mut"><span class="dt">{{r.created_at[:16]}}</span></span></div>
 <div class="kv"><div><div class="k">المستخدم</div><div class="vv"><a href="/user/{{r.tg_id}}">{{r['game_login'] or r.tg_id}}</a></div></div>
 <div><div class="k">الطريقة</div><div class="vv">{{methods[r.method]}}</div></div><div><div class="k">المبلغ</div><div class="vv">{{'{:,.0f}'.format(r.amount)}}</div></div>
-<div><div class="k">يعادل بالدولار</div><div class="vv"><span class="dt">{{'%.2f'|format(r.usd)}}$</span></div></div><div><div class="k">{{'رقم العملية' if r.kind=='topup' else 'الحساب المستلم'}}</div><div class="vv">{{r.ref}}</div></div></div>
+<div><div class="k">يعادل بالدولار</div><div class="vv"><span class="dt">{{'%.2f'|format(r.usd)}}$</span></div></div><div><div class="k">{{ {'topup':'رقم العملية','payout':'الحساب المستلم'}.get(r.kind,'حساب Ichancy') }}</div><div class="vv">{{r.ref}}</div></div></div>
+{% if pws and r.id in pws %}<div class="note warn">كلمة سر الحساب المطلوب: <b class="dt">{{pws[r.id]}}</b></div>{% endif %}
 {% if r.status=='pending' %}<form method="post" class="bar"><input type="hidden" name="_t" value="{{tok}}"><input type="hidden" name="id" value="{{r.id}}">
 {% if r.kind=='topup' %}<div><label>المبلغ المعتمد بالدولار</label><input name="usd" value="{{'%.2f'|format(r.usd)}}"></div>{% endif %}
 <div><label>ملاحظة أو سبب الرفض</label><input name="note"></div>
-<button class="btn" name="act" value="approve">{{'اعتماد وشحن المحفظة' if r.kind=='topup' else 'تم التحويل'}}</button><button class="btn danger" name="act" value="reject">رفض</button></form>
+<button class="btn" name="act" value="approve">{{ {'topup':'اعتماد وشحن المحفظة','payout':'تم التحويل'}.get(r.kind,'تم التنفيذ على الموقع') }}</button><button class="btn danger" name="act" value="reject">رفض</button></form>
 {% elif r.note %}<div class="mut">{{r.note}}</div>{% endif %}</div>
 {% else %}<div class="empty">لا توجد طلبات في هذا التبويب.</div>{% endfor %}</section>"""),
 
@@ -441,7 +446,7 @@ TEMPLATES = {"base.html": BASE,
 {% for k in keys %}<div><label for="{{k}}">{{labels[k]}}</label><input id="{{k}}" name="{{k}}" value="{{v[k]}}">{% if hints[k] %}<div class="hint">{{hints[k]}}</div>{% endif %}</div>{% endfor %}{% if title=='ربط Ichancy' %}<div><label for="pw">كلمة سر الكاشير</label><input id="pw" name="ichancy_password" type="password" autocomplete="new-password" placeholder="اتركها فارغة للإبقاء على الحالية"></div>{% endif %}</div></div></section>{% endfor %}
 <section class="panel"><div class="ph"><h2>نصوص وتشغيل</h2></div><div class="pb"><label for="wr">رسالة البداية (قبل الاشتراك بالقناة)</label><textarea id="wr" name="welcome_rules" rows="8">{{v.welcome_rules}}</textarea><div style="height:14px"></div><label for="g">نص الشروط والأحكام</label><textarea id="g" name="terms_text" rows="9">{{v.terms_text}}</textarea>
 <div style="height:14px"></div><label for="s">نص دعم الموقع (مشكلة تقنية ضمن الموقع)</label><textarea id="s" name="site_support_text" rows="4">{{v.site_support_text}}</textarea>
-<div style="height:14px"></div><label style="display:flex;gap:10px;align-items:center;font-weight:400"><input type="checkbox" name="maintenance" {{'checked' if v.maintenance=='1'}} style="width:auto"> وضع الصيانة: يوقف البوت للمستخدمين مؤقتاً</label></div></section>
+<div style="height:14px"></div><label style="display:flex;gap:10px;align-items:center;font-weight:400"><input type="checkbox" name="maintenance" {{'checked' if v.maintenance=='1'}} style="width:auto"> وضع الصيانة: يوقف البوت للمستخدمين مؤقتاً</label><label style="display:flex;gap:10px;align-items:center;margin-top:12px"><input type="checkbox" name="manual_mode" {{'checked' if v.manual_mode=='1'}} style="width:auto"> الوضع اليدوي: تنفّذ عمليات Ichancy بنفسك</label></div></section>
 <button class="btn">حفظ الإعدادات</button></form>"""),
 }
 app.jinja_loader = DictLoader(TEMPLATES)

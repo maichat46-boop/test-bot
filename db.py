@@ -1,7 +1,7 @@
 """طبقة قاعدة البيانات (SQLite) — كل العمليات المالية ذرّية."""
 import os, sqlite3, threading, secrets
 
-DB_PATH = os.getenv("DB_PATH", "data.db")
+DB_PATH = os.getenv("DB_PATH") or os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", ""), "data.db")
 _lock = threading.RLock()
 _c = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30, isolation_level=None)
 _c.row_factory = sqlite3.Row
@@ -65,6 +65,7 @@ DEFAULTS = {
     "usdt_address": "",         # عنوان استلام USDT TRC20 (CWallet)
     "syp_per_nsp": "10",        # كم ليرة دفع مقابل 1 NSP على الموقع
     "facebook_url": "",
+    "manual_mode": "1",         # 1 = الأدمن ينفّذ عمليات Ichancy بنفسه
     "welcome_rules": "شروط يجب معرفتها قبل استخدام البوت:\n\n1- التخصيص: البوت لإنشاء حسابات Ichancy وشحنها والسحب منها.\n2- الاستقلالية: حسابك هنا مستقل عن أي بوت آخر.\n3- القيود: يُمنع استخدام البوت لتبديل العملات، والمخالفة تجمّد الحساب.\n4- النزاهة: حساب واحد لكل شخص.\n\n🔻 انضم إلى قناتنا لتتمكن من استخدام البوت ومتابعة آخر التحديثات.",
     "referral_min_active": "3",  # أقل عدد إحالات نشطة لاحتساب أرباح الإحالة
     "gift_fee_percent": "0",     # عمولة الإهداء %

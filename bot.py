@@ -126,13 +126,14 @@ async def hub(update, ctx, u):
         await say(update, "⚡️ <b>حساب Ichancy</b>\n\nليس لديك حساب بعد. أنشئ حسابك الآن:",
                   M([[b("إنشاء حساب جديد ➕", "create_account")], [b("🏠 القائمة الرئيسية", "menu")]]), h=True)
         return
-    bal = await asyncio.to_thread(api.player_balance, u["player_id"])
+    if not ops.manual(): u = await ensure_pid(u)
+    bal = None if ops.manual() else await asyncio.to_thread(api.player_balance, u["player_id"])
     pw = ops.dec(u["pw_enc"]) or "غير محفوظة"
     await say(update,
               "⚡️ <b>حساب Ichancy</b>\n\n🌐 https://www.ichancy.com/ar\n"
               f"👤 الدخول: <code>{html.escape(u['game_login'])}</code>\n📧 الإيميل: <code>{html.escape(u['email'] or '—')}</code>\n"
-              f"🔒 كلمة السر: <code>{html.escape(pw)}</code>\n🆔 رقم اللاعب: <code>{u['player_id']}</code>\n\n"
-              f"🎰 رصيد الحساب: {'غير متاح' if bal is None else f'{int(bal):,}'} NSP\n💼 رصيد المحفظة: {u['wallet']:.2f}$\n"
+              f"🔒 كلمة السر: <code>{html.escape(pw)}</code>\n🆔 رقم اللاعب: <code>{'—' if u['player_id'] == 'manual' else u['player_id']}</code>\n\n"
+              f"🎰 رصيد الحساب: {'تجده في الموقع' if bal is None else f'{int(bal):,} NSP'}\n💼 رصيد المحفظة: {u['wallet']:.2f}$\n"
               f"💱 سعر الصرف: 1$ = {db.site_rate():,.0f} NSP",
               M([[b("سحب من الحساب 📤", "withdrawal_account"), b("شحن الحساب 📥", "deposit_account")],
                  [b("🏠 القائمة الرئيسية", "menu")]]), h=True)
@@ -221,6 +222,16 @@ async def got_password(update: Update, ctx):
     except Exception: pass
     if len(pw) < 8 or " " in pw:
         await say(update, "❌ كلمة المرور يجب ألا تقل عن 8 أحرف وبلا مسافات. أدخلها مجدداً:"); return S_PASS
+    if ops.manual():
+        u = db.get_user(update.effective_user.id)
+        if u["game_login"] or pending_req(u["tg_id"], "acc"):
+            await say(update, "لديك حساب أو طلب إنشاء قيد التنفيذ.", BACK); return END
+        if db.q("SELECT 1 FROM users WHERE lower(game_login)=lower(?) UNION SELECT 1 FROM requests WHERE kind='acc' AND status='pending' AND lower(ref)=lower(?)", (base, base), one=True):
+            await say(update, "❌ الاسم محجوز، أدخل اسماً آخر:"); return S_USER
+        db.x("UPDATE users SET pw_enc=? WHERE tg_id=?", (ops.enc(pw), u["tg_id"]))
+        rid = await manual_req(ctx, u, "acc", 0, 0, base, f"أنشئ حساباً:\nالدخول: {base}\nكلمة السر: {pw}\nالإيميل: {base}@{api.domain}")
+        ctx.user_data.clear()
+        await say(update, f"⏳ استلمنا طلب إنشاء الحساب #{rid}. سيصلك إشعار عند جاهزيته.", BACK); return END
     login, err = base, None
     for attempt in range(8):  # عند تكرار الاسم نضيف لاحقة عشوائية كما في البوت الأصلي
         ok, err = await asyncio.to_thread(api.register, login, pw)
@@ -267,12 +278,38 @@ def one_step(state, prompt, fn, numeric=True, need_account=True):
 
 def welcome_kb(u): return M([[b("⚡️ حساب Ichancy", "ichancy")], [b("🏠 القائمة الرئيسية", "menu")]])
 
+def pending_req(tg, kind):
+    return db.q("SELECT id FROM requests WHERE tg_id=? AND kind=? AND status='pending'", (tg, kind), one=True)
+
+async def manual_req(ctx, u, kind, amount, usd, ref, details):
+    rid = db.x("INSERT INTO requests(tg_id,kind,method,amount,usd,ref) VALUES(?,?,'manual',?,?,?)", (u["tg_id"], kind, amount, usd, ref))[1]
+    if kind == "gdep": db.log(u["tg_id"], "deposit_game", -usd, int(amount), "pending", note=f"#{rid}")
+    try:
+        await ctx.bot.send_message(ADMIN_ID, f"🛎 طلب {ops.KINDS[kind]} #{rid}\nالمستخدم: {u['tg_id']}\n{details}\n\nنفّذه من لوحة الكاشير ثم اضغط موافقة.",
+                                   reply_markup=M([[b("✅ تم التنفيذ", f"approve_{rid}"), b("❌ رفض", f"reject_{rid}")]]))
+    except Exception as e: log.warning("notify admin: %s", e)
+    return rid
+
+async def ensure_pid(u):
+    """حسابات أُنشئت يدوياً: نجلب رقم اللاعب عند العودة للوضع التلقائي."""
+    if u["player_id"] != "manual": return u
+    pid = await asyncio.to_thread(api.find_player_id, u["game_login"])
+    if pid: db.x("UPDATE users SET player_id=? WHERE tg_id=?", (pid, u["tg_id"]))
+    return db.get_user(u["tg_id"])
+
 async def do_deposit(ctx, u, nsp):
     nsp, rate = int(nsp), db.site_rate()
     if rate <= 0: return "⚠️ سعر الصرف غير مضبوط، تواصل مع الإدارة."
     usd = math.ceil(nsp / rate * 100 - 1e-6) / 100
     if usd < db.getf("min_deposit"): return f"❌ أقل مبلغ للشحن {db.getf('min_deposit'):g}$ (≈ {math.ceil(db.getf('min_deposit') * rate):,} NSP)"
+    if ops.manual() and pending_req(u["tg_id"], "gdep"): return "⏳ لديك طلب شحن قيد التنفيذ، انتظر إتمامه."
+    if not ops.manual():
+        u = await ensure_pid(u)
+        if u["player_id"] == "manual": return "❌ تعذر ربط حسابك، تواصل مع الدعم."
     if not db.wallet_take(u["tg_id"], usd): return f"❌ رصيدك غير كافٍ. المطلوب {usd}$ ورصيدك {fresh(u)['wallet']:.2f}$"
+    if ops.manual():
+        rid = await manual_req(ctx, u, "gdep", nsp, usd, u["game_login"], f"اشحن الحساب {u['game_login']} بمبلغ {nsp:,} NSP")
+        return f"⏳ استلمنا طلبك #{rid}. خُصم {usd}$ وسيصلك إشعار عند الشحن."
     tid = db.log(u["tg_id"], "deposit_game", -usd, nsp, "pending")  # يُسجَّل قبل الطلب
     ok, err = await asyncio.to_thread(api.deposit, u["player_id"], nsp)
     if ok:
@@ -293,6 +330,12 @@ async def do_withdraw(ctx, u, nsp):
     nsp, rate = int(nsp), db.site_rate()
     if rate <= 0: return "⚠️ سعر الصرف غير مضبوط، تواصل مع الإدارة."
     if nsp / rate < db.getf("min_withdraw"): return f"❌ أقل مبلغ للسحب {db.getf('min_withdraw'):g}$ (≈ {math.ceil(db.getf('min_withdraw') * rate):,} NSP)"
+    if ops.manual():
+        if pending_req(u["tg_id"], "gwd"): return "⏳ لديك طلب سحب قيد التنفيذ، انتظر إتمامه."
+        usd = math.floor(nsp / rate * 100 + 1e-6) / 100
+        rid = await manual_req(ctx, u, "gwd", nsp, usd, u["game_login"], f"اسحب {nsp:,} NSP من الحساب {u['game_login']}")
+        return f"⏳ استلمنا طلبك #{rid}. يُضاف {usd}$ إلى محفظتك بعد تنفيذ السحب."
+    u = await ensure_pid(u)
     bal = await asyncio.to_thread(api.player_balance, u["player_id"])
     if bal is None: return "❌ تعذر الاتصال بالخدمة، حاول لاحقاً."
     if bal < nsp: return f"❌ رصيد حسابك {int(bal):,} NSP فقط."

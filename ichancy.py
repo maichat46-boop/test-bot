@@ -20,13 +20,13 @@ class Ichancy:
                 ops.dec(db.get("ichancy_password")) or os.getenv("ICHANCY_PASSWORD", ""))
 
     def _raw(self, path, payload, token=None):
-        h = {"User-Agent": os.getenv("USER_AGENT", "Mozilla/5.0"), "Accept": "application/json",
+        h = {"User-Agent": os.getenv("USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0 Safari/537.36", "Accept": "application/json",
              "Origin": "https://agents.ichancy.com", "Referer": "https://agents.ichancy.com/"}
         if token: h["Authorization"] = f"Bearer {token}"  # الملف لا يذكر الترويسة: هذا افتراض
         r = requests.post(self.base + path, json=payload, headers=h, timeout=30)
         try: j = r.json()   # أخطاء 422 تأتي أيضاً بجسم JSON
         except ValueError:
-            raise RuntimeError(f"ردّ غير مفهوم من الموقع (HTTP {r.status_code})")
+            raise RuntimeError(f"ردّ غير مفهوم من الموقع (HTTP {r.status_code}, server={r.headers.get('server')}, cf={r.headers.get('cf-mitigated')})")
         if r.status_code >= 500 or "result" not in j:
             raise RuntimeError(f"خطأ من الموقع (HTTP {r.status_code})")
         return j
@@ -72,7 +72,7 @@ class Ichancy:
         return j
 
     def keepalive(self):
-        if self.mock: return True, "mock"
+        if self.mock or ops.manual(): return True, "skipped"
         ok = self.agent_balance() is not None
         return ok, self.error
 
@@ -124,6 +124,7 @@ class Ichancy:
 
     def agent_balance(self):
         if self.mock: return 10**9
+        if ops.manual(): return None
         try:
             v = self._nsp("getAgentAllWallets", {}); self.error = ""; return v
         except Exception as e:
